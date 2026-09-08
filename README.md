@@ -29,7 +29,7 @@ used is documented in the code script file. Most of the scripts are either `Rmd`
 ### Where to find the code for specific analysis
 
 | Type of Analysis | Category | File name | Section |
-|----------|----------|----------|
+|----------|----------|----------|----------|
 | Differentially abundant analysis (DAP) using limma | Main | `KAND_Olink_Proteomics_Analysis.Rmd` |   |
 | Diagnostic performance (ROC) | Main |  `KAND_Olink_Proteomics_Analysis.Rmd` |   |
 | Elastic Net (EN) analysis | Main | `KAND_Olink_Proteomics_Analysis.Rmd` |  |
