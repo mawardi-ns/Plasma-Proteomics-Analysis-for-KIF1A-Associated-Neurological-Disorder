@@ -30,11 +30,11 @@ used is documented in the code script file. Most of the scripts are either `Rmd`
 
 | Type of Analysis | Category | File name | Section |
 |----------|----------|----------|
-| Differentially abundant analysis (DAP) using limma | Main | `KAND_Olink_Proteomics_Analysis.Rmd` | 
-| Diagnostic performance (ROC) | Main |  `KAND_Olink_Proteomics_Analysis.Rmd` |
-| Elastic Net (EN) analysis | Main | `KAND_Olink_Proteomics_Analysis.Rmd` |
-| Clinical severity analysis | Main | `KAND_Olink_Proteomics_Analysis.Rmd` |
-| Orthogonal or cross-platform analysis (SIMOA and Olink) | Main | `KAND_Olink_Proteomics_Analysis.Rmd` |
+| Differentially abundant analysis (DAP) using limma | Main | `KAND_Olink_Proteomics_Analysis.Rmd` |   |
+| Diagnostic performance (ROC) | Main |  `KAND_Olink_Proteomics_Analysis.Rmd` |   |
+| Elastic Net (EN) analysis | Main | `KAND_Olink_Proteomics_Analysis.Rmd` |  |
+| Clinical severity analysis | Main | `KAND_Olink_Proteomics_Analysis.Rmd` |  |
+| Orthogonal or cross-platform analysis (SIMOA and Olink) | Main | `KAND_Olink_Proteomics_Analysis.Rmd` |  |
 
 Other than main analyses, we also performed preliminary data inspection and quality controls. The assessments
 are described as follow:
