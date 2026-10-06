@@ -1,0 +1,163 @@
+---
+title: "NfL Method Comparison in EDTA Plasma: Olink NEFL vs Simoa"
+author: "Habibah Agianda"
+date: "2026-02-15"
+output:
+  html_document:
+    theme: flatly
+    toc: true
+    code_folding: hide
+  github_document:
+    toc: true
+---
+
+# Introduction
+
+This analysis compares plasma neurofilament light (NfL) measured on two
+platforms, Olink Target 48 Neurodegeneration (NEFL) and Simoa, in
+EDTA-tube samples from KIF1A patients and EDTA controls. Agreement is
+assessed with Pearson correlation and Passing-Bablok regression.
+
+Participant data are not included in this repository. The notebook
+expects a file `data/nfl_edta_public.csv` with one row per sample and
+three columns: `spg` (group), `mean_conc` (Simoa NfL, pg/mL) and `NEFL`
+(Olink NEFL, pg/mL). Data cleaning and sample matching were done
+upstream and are not part of this repository.
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, fig.showtext = TRUE)
+
+library(tidyverse)
+library(ggpubr)
+library(mcr)
+library(showtext)
+
+# Inter from Google Fonts; falls back to the default sans font offline
+font_family <- tryCatch({
+  font_add_google("Inter", "label_font")
+  "label_font"
+}, error = function(e) "sans")
+showtext_auto()
+
+spg_colors <- c(
+  "KIF1A"        = "#c77c1f",   # amber/orange
+  "Control_EDTA" = "#a0a0a0"    # light grey
+)
+
+dir.create("figures", showWarnings = FALSE)
+```
+
+# Data
+
+```{r load-data}
+edta_nfl <- read_csv("data/nfl_edta_public.csv", show_col_types = FALSE) %>%
+  filter(!is.na(mean_conc), !is.na(NEFL))
+
+edta_nfl %>% count(spg)
+```
+There are 77 samples used in this analysis. 
+For controls, 44/51 EDTA controls have both Simoa and Olink data.
+For patients, 33/38 patients have both Simoa and Olink data.
+
+# Pearson correlation
+
+```{r pearson, warning=FALSE}
+corr_edta1 <- ggplot(edta_nfl, aes(x = mean_conc, y = NEFL, color = spg)) +
+  geom_point(size = 2.5, alpha = 0.7) +
+  geom_smooth(color = "grey40", method = "lm", se = FALSE, linewidth = 0.5) +
+  stat_cor(method = "pearson", label.x.npc = "left", show.legend = FALSE) +
+  labs(
+    title = "Orthogonal correlation of NfL",
+    y = "NEFL Olink (pg/mL)",
+    x = "pNfL Simoa (pg/mL)"
+  ) +
+  scale_color_manual(values = spg_colors) +
+  theme_bw(base_size = 20, base_family = font_family) +
+  theme(
+    legend.position = "right",
+    plot.title = element_text(size = 20, face = "bold", hjust = 0.5),
+    axis.text = element_text(size = 20),
+    axis.title = element_text(size = 20),
+    legend.text = element_text(size = 20)
+  )
+
+ggsave("figures/corr_edta_pearson.png", corr_edta1, width = 8, height = 6, dpi = 300)
+knitr::include_graphics("figures/corr_edta_pearson.png")
+```
+
+# Passing-Bablok regression
+
+Confidence intervals are bootstrapped (999 resamples, `mcr` default), so
+a fixed seed is set to make them reproducible.
+
+```{r passing-bablok}
+pb_fit <- mcreg(
+  x = edta_nfl$mean_conc, y = edta_nfl$NEFL,
+  method.reg = "PaBa",
+  mref.name = "Simoa", mtest.name = "Olink",
+  rng.seed = 2026
+)
+
+pb_coef <- getCoefficients(pb_fit)
+
+pb_coef %>%
+  as.data.frame() %>%
+  rownames_to_column("term") %>%
+  transmute(term,
+            estimate = round(EST, 2),
+            `95% CI` = paste0("[", round(LCI, 2), ", ", round(UCI, 2), "]")) %>%
+  knitr::kable()
+
+pb_intercept <- pb_coef["Intercept", "EST"]
+pb_slope     <- pb_coef["Slope", "EST"]
+pb_label <- sprintf("NEFL-Olink = %.3f %s %.3fx NfL Simoa",
+                    pb_intercept,
+                    ifelse(pb_slope < 0, "-", "+"),
+                    abs(pb_slope))
+
+# Regression line with CI band
+x_seq   <- seq(min(edta_nfl$mean_conc), max(edta_nfl$mean_conc), length.out = 200)
+pb_resp <- calcResponse(pb_fit, x.levels = x_seq)
+
+pb_band <- data.frame(
+  x   = pb_resp[, "X"],
+  y   = pb_resp[, "Y"],
+  lci = pb_resp[, "Y.LCI"],
+  uci = pb_resp[, "Y.UCI"]
+)
+```
+
+```{r passing-bablok-plot, warning=FALSE}
+corr_edta <- ggplot(edta_nfl, aes(x = mean_conc, y = NEFL, color = spg)) +
+  geom_ribbon(data = pb_band, aes(x = x, ymin = lci, ymax = uci),
+              inherit.aes = FALSE, fill = "grey60", alpha = 0.25) +
+  geom_line(data = pb_band, aes(x = x, y = y),
+            inherit.aes = FALSE, color = "grey40", linewidth = 0.8) +
+  geom_point(size = 3.5, alpha = 0.7) +
+  stat_cor(aes(group = 1), method = "pearson",
+           label.x.npc = "left", show.legend = FALSE,
+           family = font_family, size = 16) +
+  annotate("text", x = -Inf, y = Inf, hjust = -0.06, vjust = 5.5,
+           label = pb_label, size = 16, family = font_family) +
+  labs(
+    y = "NEFL Olink (pg/mL)",
+    x = "NfL Simoa (pg/mL)"
+  ) +
+  scale_color_manual(values = spg_colors) +
+  theme_bw(base_size = 12, base_family = font_family) +
+  theme(
+    legend.position = "none",
+    axis.text = element_text(size = 42),
+    axis.title = element_text(size = 42)
+  )
+
+ggsave("figures/corr_edta_passing_bablok.tiff", corr_edta, width = 6, height = 6, dpi = 300)
+ggsave("figures/corr_edta_passing_bablok.png",  corr_edta, width = 6, height = 6, dpi = 300)
+knitr::include_graphics("figures/corr_edta_passing_bablok.png")
+```
+
+# Session info
+
+```{r session-info}
+sessionInfo()
+```
