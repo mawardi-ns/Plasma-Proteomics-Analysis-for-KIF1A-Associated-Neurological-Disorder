@@ -34,7 +34,7 @@ used is documented in the code script file. Most of the scripts are either `Rmd`
 | Diagnostic performance (ROC) | Main |  `kif1a_olink_analysis_code.Rmd` |   |
 | Elastic Net (EN) analysis | Main | `kif1a_olink_analysis_code.Rmd` |  |
 | Clinical severity analysis | Main | `kif1a_olink_analysis_code.Rmd` |  |
-| Orthogonal or cross-platform analysis (SIMOA and Olink) | Main | `` |  |
+| Orthogonal or cross-platform analysis (SIMOA and Olink) | Main | `edta_passing_bablok.Rmd` |  |
 
 Other than main analyses, we also performed preliminary data inspection and quality controls. The assessments
 are described as follow:
