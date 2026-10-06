@@ -10,10 +10,10 @@ neurodevelopmental and neurodegenerative phenotypes, including hereditary spasti
 (2) identifying candidate biomarkers associated with disease status and severity
 
 ### Analyses performed to address the main questions
-(1) Differentially abundant analysis
+(1) Differential abundance analysis
 (2) Diagnostic performance (ROC) of individual protein marker and combined proteins as a panel
-(3) Elastic Net (EN) analysis of 35 passed-QC assays and all DAPs
-(4) Clinical severity analysis (SPRS/GMFCS/SPATAX) using linear regression models 
+(3) Elastic Net (EN) analysis of 35 passed-QC assays and all 10 DAPs
+(4) Clinical severity analysis (SPRS) using linear regression models 
 (5) Orthogonal analysis of neurofilament light polypeptide (NfL) between Olink and SIMOA using Passing-Bablok
 
 ### Data type and code documentation format
@@ -30,19 +30,19 @@ used is documented in the code script file. Most of the scripts are either `Rmd`
 
 | Type of Analysis | Category | File name | Section |
 |----------|----------|----------|----------|
-| Differentially abundant analysis (DAP) using limma | Main | `KAND_Olink_Proteomics_Analysis.Rmd` |   |
-| Diagnostic performance (ROC) | Main |  `KAND_Olink_Proteomics_Analysis.Rmd` |   |
-| Elastic Net (EN) analysis | Main | `KAND_Olink_Proteomics_Analysis.Rmd` |  |
-| Clinical severity analysis | Main | `KAND_Olink_Proteomics_Analysis.Rmd` |  |
-| Orthogonal or cross-platform analysis (SIMOA and Olink) | Main | `KAND_Olink_Proteomics_Analysis.Rmd` |  |
+| Differentially abundant analysis (DAP) using limma | Main | `kif1a_olink_analysis_code.Rmd` |   |
+| Diagnostic performance (ROC) | Main |  `kif1a_olink_analysis_code.Rmd` |   |
+| Elastic Net (EN) analysis | Main | `kif1a_olink_analysis_code.Rmd` |  |
+| Clinical severity analysis | Main | `kif1a_olink_analysis_code.Rmd` |  |
+| Orthogonal or cross-platform analysis (SIMOA and Olink) | Main | `` |  |
 
 Other than main analyses, we also performed preliminary data inspection and quality controls. The assessments
 are described as follow:
 
 | Type of Analysis | Category | File name |
 |----------|----------|----------|
-| Study cohort assessment (Fisher's Exact Test, Wilcoxon Rank Sum Test)| Data inspection | `KAND_Olink_Proteomics_Analysis.Rmd` |
-| PC plot visualization and PC-Covariate analysis | Data inspection | `KAND_Olink_Proteomics_Analysis.Rmd` |
+| Study cohort assessment (Fisher's Exact Test, Wilcoxon Rank Sum Test)| Data inspection | `kif1a_olink_analysis_code.Rmd` |
+| PC plot visualization and PC-Covariate analysis | Data inspection | `kif1a_olink_analysis_code.Rmd` |
 | Data cleaning and filtering | QC | `20260805_1_QC_KIF1A.Rmd` |
 
 
