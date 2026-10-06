@@ -1,0 +1,1657 @@
+---
+title: "Targeted Plasma Proteomics in KIF1A-Associated Neurological Disorder (KAND)"
+subtitle: "Differential Abundance, Diagnostic Panels, and Clinical Severity Correlation"
+author: "H. Agianda (2026)"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    theme: flatly
+    toc: true
+    toc_float: true
+    toc_depth: 4
+    code_folding: hide
+---
+
+<!--
+DATA ACCESS
+Participant-level data are not included in this repository. Local file paths,
+participant-level metadata corrections, and the data-preparation code live in
+private/private_config.R and private/data_prep.R, which are git-ignored.
+The analysis from Section 2.2 onward is fully included here.
+-->
+
+# 1. Setup
+
+## 1.1 Libraries
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+
+# --- data wrangling / IO ---
+library(tidyverse)
+library(readxl)
+library(openxlsx)
+library(fuzzyjoin)
+library(stringr)
+library(purrr)
+library(tibble)
+library(haven)
+library(here)
+
+# --- stats / modeling ---
+library(limma)
+library(MatchIt)
+library(pROC)
+library(glmnet)
+library(broom)
+
+# --- Olink / proteomics ---
+library(OlinkAnalyze)
+
+# --- plotting ---
+library(ggplot2)
+library(ggrepel)
+library(ggpubr)
+library(ggcorrplot)
+library(pheatmap)
+library(ComplexHeatmap)
+library(circlize)
+library(grid)
+library(showtext)
+library(patchwork)
+library(gghalves)   # remotes::install_github("erocoar/gghalves")
+
+# --- tables / reporting ---
+library(knitr)
+library(gt)
+library(officer)
+library(flextable)
+
+# --- misc ---
+library(httr)
+library(jsonlite)
+library(dplyr)
+```
+
+## 1.2 Private configuration
+
+```{r config, include=FALSE}
+config_file <- here::here("private", "private_config.R")
+if (!file.exists(config_file)) {
+  stop("Missing private/private_config.R (see config_template.R).")
+}
+source(config_file)   # defines: paths, nhx_event_override, apply_metadata_corrections()
+```
+
+## 1.3 Fonts
+
+```{r fonts, include=FALSE}
+font_add_google("Arimo", "mont")        # Arimo looks like Arial/Helvetica
+font_add_google("Arimo", "label_font")
+showtext_auto()
+```
+
+## 1.4 Palettes
+
+All colors used anywhere in the document live here so there is exactly one place to change.
+
+```{r palettes}
+# Group (binary Patients vs Controls) -- used on nearly every plot
+group_colors <- c("Controls" = "#4a4a4a", "Patients" = "#e08c00")
+
+# Legacy aliases kept for readability where original code referred to these names
+my_cols        <- c("Control" = "#4a4a4a", "Patient" = "#e08c00")
+color_type     <- c("KIF1A" = "#e08c00", "Controls" = "#4a4a4a")
+subtype_colors <- group_colors
+
+# Sex
+sex_colors <- c(Female = "#CC79A7", Male = "#0072B2")
+
+# Pathway annotation (heatmap row groups)
+pathway_colors <- c(
+  "Synaptic function"  = "#B2182B",
+  "Neurodegeneration"  = "#8FB4D9",
+  "Clearance"          = "#B8A0D9",
+  "Vascular function"  = "#A8C9A0",
+  "Neuroinflammation"  = "#E8C77E"
+)
+
+# Continuous age gradient (heatmap / annotation)
+age_col_fun <- circlize::colorRamp2(
+  seq(0, 35, length.out = 5),
+  c("#FDE725", "#5DC863", "#21918C", "#3B528B", "#440154")
+)
+
+# Heatmap body (diverging, soft blue-white-coral)
+hm_col <- circlize::colorRamp2(
+  seq(-3, 3, length.out = 7),
+  c("#4A7BA8", "#8FB4D9", "#C9DDF0", "#FAFAF8", "#F5D5CC", "#E8A0A0", "#C9706B")
+)
+
+# GMFCS / SPATAX binarized severity colors
+gmfcs_colors  <- c("GMFCS < IV" = "#4a4a4a",  "GMFCS \u2265 IV" = "#e08c00")
+spatax_colors <- c("SPATAX < 6" = "#4a4a4a",  "SPATAX \u2265 6" = "#a00000")
+
+# ROC line colors
+roc_single_col  <- "#e08c00"
+roc_multi_cols  <- c("#a00000", "#7FB9D6", "#8C5A2B")
+roc_panel_col   <- "#4a2377"
+
+# ggplot text helpers
+annotation_colors <- list(
+  sex   = sex_colors,
+  group = group_colors,
+  "Age (years)" = colorRampPalette(c("#FDE725", "#21918C", "#440154"))(100)
+)
+all_annotation_colors <- c(annotation_colors, list(Pathway = pathway_colors))
+
+mont_sm    <- gpar(fontfamily = "mont", fontsize = 16)
+mont_title <- gpar(fontfamily = "mont", fontsize = 0, fontface = "bold")
+
+# Save a ggplot at publication size, then show that same file in the knitted report.
+# Text sizes in this document are tuned for ggsave() + showtext, so displaying the
+# saved file keeps the report identical to the exported figures. TIFFs don't display
+# in browsers, so a PNG preview is written alongside them.
+save_and_show <- function(plot, filename, width, height, dpi = 300) {
+  ggsave(filename, plot, width = width, height = height, dpi = dpi)
+  preview <- filename
+  if (grepl("\\.tiff?$", filename)) {
+    preview <- sub("\\.tiff?$", "_preview.png", filename)
+    ggsave(preview, plot, width = width, height = height, dpi = dpi)
+  }
+  if (isTRUE(getOption("knitr.in.progress"))) knitr::include_graphics(preview, dpi = dpi) else plot
+}
+```
+
+# 2. Data Loading & Cleaning
+
+Cohort: 38 KIF1A/KAND patients vs. 51 candidate controls (EDTA tubes, 6 plates), Olink Target 48
+Neurodegenerative panel, absolute quantification (pg/mL). QC is performed in a separate Rmd; this
+document assumes QC-passed data.
+
+## 2.1 Data preparation (private)
+
+Data loading, ID reconciliation, and cleaning are run from a private script that is not part of
+this repository. In brief, it:
+
+- loads the natural-history clinical data and the NfL plate files, used to link sample IDs to
+  clinical assessments (enrollment visit unless otherwise specified);
+- applies source-verified corrections to date of birth (and therefore age at sampling), sex, and
+  seizure status for a small number of participants;
+- loads QC-passed Olink data (SDC4 excluded) and merges it with the sample manifest, removing
+  plate controls, bridging replicates, and wells that failed QC;
+- builds patient and control tables (ID, sex, age at sampling, protein values) for matching.
+
+```{r data-prep}
+source(here::here("private", "data_prep.R"))
+
+required_objects <- c("patient_metadata", "patients_slim", "controls_slim", "df_pat", "df_ctrl")
+stopifnot(all(sapply(required_objects, exists)))
+
+n_missing_metadata  # Olink patients without clinical metadata (should be 0)
+table(patient_metadata$participant_sex.factor)
+c(patients = nrow(patients_slim), candidate_controls = nrow(controls_slim))
+```
+
+## 2.2 1:1 age/sex matching
+
+```{r matching}
+combined <- bind_rows(
+  patients_slim %>% mutate(group = 1),
+  controls_slim %>% mutate(group = 0)
+)
+
+m <- matchit(group ~ age_y + sex, data = combined, method = "nearest", ratio = 1)
+
+matched_data <- match.data(m) %>%
+  mutate(group = factor(group, levels = c(0, 1), labels = c("Controls", "Patients")))
+```
+
+```{r matching-check, fig.height=3}
+ggplot(matched_data, aes(x = age_y, fill = group)) +
+  geom_histogram(bins = 30, color = "white") +
+  facet_wrap(~ group) +
+  scale_fill_manual(values = group_colors) +
+  theme_minimal()
+```
+
+# 3. Table One (Matched Cohort)
+
+```{r table-one}
+summarize_group <- function(df) {
+  list(
+    sex = df %>% count(sex) %>% mutate(pct = round(100 * n / sum(n), 1)),
+    age = df %>% summarise(
+      n = n(), mean_age = mean(age_y, na.rm = TRUE), sd_age = sd(age_y, na.rm = TRUE),
+      median_age = median(age_y, na.rm = TRUE),
+      q1 = quantile(age_y, 0.25, na.rm = TRUE), q3 = quantile(age_y, 0.75, na.rm = TRUE),
+      iqr_age = IQR(age_y, na.rm = TRUE)
+    )
+  )
+}
+
+ctrl <- matched_data %>% filter(group == "Controls")
+pat  <- matched_data %>% filter(group == "Patients")
+
+summarize_group(ctrl)
+summarize_group(pat)
+```
+
+```{r table-one-tests}
+sex_table <- table(matched_data$group, matched_data$sex)
+sex_table
+chisq.test(sex_table)
+fisher.test(sex_table)
+
+shapiro.test(ctrl$age_y)
+shapiro.test(pat$age_y)
+
+t.test(age_y ~ group, data = matched_data)
+wilcox.test(age_y ~ group, data = matched_data)
+
+# Paired versions -- valid only if ctrl/pat rows are in 1:1 matched-pair order
+t.test(pat$age_y, ctrl$age_y, paired = TRUE)
+wilcox.test(pat$age_y, ctrl$age_y, paired = TRUE)
+```
+
+# 4. Protein Matrix & Sample Annotation
+
+## 4.1 Pathway annotation (heatmap row groups)
+
+Pathway annotation is based on Olink T48 Neurodegeneration classification.
+https://7074596.fs1.hubspotusercontent-na1.net/hubfs/7074596/3.Brochures/1668-Olink-Target-48-Neuro%20Brochure%202025.pdf
+
+```{r pathway-annotation}
+pathway_annotation <- data.frame(
+  Pathway = c(
+    rep("Synaptic function", 11), rep("Neurodegeneration", 13),
+    rep("Clearance", 8), rep("Vascular function", 2), rep("Neuroinflammation", 7)
+  ),
+  row.names = c(
+    "NPTX1", "NPTX2", "NPTXR", "SMOC1", "CLSTN3", "STX1B", "DDC", "SYT1", "GLRX", "NLGN1",
+    "pTau217", "RTN4R", "Abeta42", "VSNL1", "Abeta40", "WWOX", "NEFL", "MOG", "GDNF", "OMG",
+    "BMP7", "EIF2AK2", "NGF", "S100B", "LRRK2", "ENO2", "SCG2", "KLB8", "BACE1", "SNCAIP",
+    "DDAH1", "TP53", "ITGAM", "ITGB2", "AGER", "FOXO3", "GFAP", "HLA-DRA", "MMP10",
+    "TREM1", "TREM2"
+  )
+)
+```
+
+## 4.2 Wide -> long -> matrix
+
+```{r protein-matrix}
+protein_matrix_final <- matched_data %>%
+  filter(!is.na(id)) %>%
+  dplyr::select(id, VSNL1:MOG) %>%
+  pivot_longer(cols = -id, names_to = "protein", values_to = "value") %>%
+  pivot_wider(names_from = id, values_from = value) %>%
+  column_to_rownames("protein") %>%
+  as.matrix()
+
+dim(protein_matrix_final)
+```
+
+## 4.3 Sample annotation (`ann_col`)
+
+```{r ann-col}
+meta_vars <- c("id", "age_y", "group", "sex")
+
+ann_col <- matched_data %>%
+  dplyr::select(all_of(meta_vars)) %>%
+  filter(!is.na(id)) %>%
+  distinct(id, .keep_all = TRUE) %>%
+  as.data.frame()
+
+row.names(ann_col) <- ann_col$id
+ann_col$id <- NULL
+
+common_ids <- intersect(colnames(protein_matrix_final), rownames(ann_col))
+expr <- protein_matrix_final[, common_ids]
+meta <- ann_col[common_ids, , drop = FALSE]
+meta$group <- factor(meta$group, levels = c("Controls", "Patients"))
+```
+
+# 5. Differential Abundance (DAP) Analysis
+
+## 5.1 limma model (age + sex + group)
+
+```{r limma-fit}
+expr_log2 <- log2(expr)
+design <- model.matrix(~ age_y + sex + group, data = meta)
+fit <- lmFit(expr_log2, design)
+fit <- eBayes(fit)
+
+res <- topTable(fit, coef = "groupPatients", number = Inf)
+
+dep_all <- res %>%
+  dplyr::select(logFC, P.Value, adj.P.Val) %>%
+  mutate(across(c(P.Value, adj.P.Val), ~ formatC(., format = "e", digits = 2)))
+write.csv(dep_all, "dep_all_kif1a.csv")
+```
+
+Ten proteins meet FDR < 0.05 & |log2FC| > 0.5 -- these are the `daps` used throughout the
+diagnostic-panel sections below. Section 7.3 deliberately does NOT restrict to `daps`; it uses
+every protein on the matrix.
+
+```{r daps}
+daps <- res %>%
+  as.data.frame() %>%
+  rownames_to_column("protein") %>%
+  filter(adj.P.Val < 0.05 & abs(logFC) > 0.5) %>%
+  pull(protein)
+
+daps
+```
+
+## 5.2 Volcano plot
+
+```{r volcano}
+volcano_df <- res %>%
+  rownames_to_column("protein") %>%
+  mutate(
+    neg_log10_fdr = -log10(adj.P.Val),
+    sig = case_when(
+      adj.P.Val < 0.05 & logFC >  1   ~ "Up (|FC|>1)",
+      adj.P.Val < 0.05 & logFC < -1   ~ "Down (|FC|>1)",
+      adj.P.Val < 0.05 & logFC >  0.5 ~ "Up (|FC|>0.5)",
+      adj.P.Val < 0.05 & logFC < -0.5 ~ "Down (|FC|>0.5)",
+      TRUE ~ "NS"
+    )
+  )
+
+label_df <- volcano_df %>% filter(adj.P.Val < 0.05 & abs(logFC) > 0.5)
+
+gg_volcano <- ggplot(volcano_df, aes(x = logFC, y = neg_log10_fdr, color = sig)) +
+  geom_point(alpha = 1, size = 3.5) +
+  scale_color_manual(values = c(
+    "Up (|FC|>1)"     = "#A8433D", "Down (|FC|>1)"   = "#355E82",
+    "Up (|FC|>0.5)"   = "#C97C7C", "Down (|FC|>0.5)" = "#8FB4D9",
+    "NS" = "#D9D9D6"
+  )) +
+  geom_vline(xintercept = c(-1, 0, 1), linetype = "dashed") +
+  geom_hline(yintercept = -log10(0.05), linetype = "dashed") +
+  geom_text_repel(data = label_df, aes(label = protein), size = 12, max.overlaps = Inf,
+                  box.padding = 0.4, point.padding = 0.2, show.legend = FALSE) +
+  labs(
+    x = "log2 fold change (Patients vs Control)",
+    y = "-log10(FDR-adjusted p-value)"
+  ) +
+  theme_bw() +
+  theme(
+    text = element_text(family = "mont"),
+    plot.title = element_text(size = 36, face = "bold"),
+    axis.title = element_text(size = 32), axis.text = element_text(size = 28),
+    legend.position = "bottom", legend.text = element_text(size = 28), legend.title = element_text(size = 28),
+    plot.subtitle = element_text(size = 32, face = "bold"),
+    plot.caption = element_text(size = 30, hjust = 0, color = "grey30", margin = margin(t = 10))
+  )
+
+save_and_show(gg_volcano, "volcano_patient_vs_control_FDR_kif1a.tiff", width = 6, height = 5)
+```
+
+## 5.3 Heatmap of DAPs (ComplexHeatmap)
+
+```{r heatmap-fn}
+plot_all_daps_complexheatmap <- function(res_df, mat, ann_col_df, pathway_annotation,
+                                          fc_cutoff = 0.5, fdr_cutoff = 0.05,
+                                          split_by_group = TRUE) {
+  daps_df <- res_df %>%
+    as.data.frame() %>%
+    rownames_to_column("protein") %>%
+    filter(adj.P.Val < fdr_cutoff & abs(logFC) > fc_cutoff)
+  if (nrow(daps_df) == 0) {
+    message("No DAPs found at FDR < ", fdr_cutoff, ", |logFC| > ", fc_cutoff)
+    return(NULL)
+  }
+  daps_ordered <- daps_df %>% arrange(logFC) %>% pull(protein)
+  n_daps <- length(daps_ordered)
+  common_samples <- intersect(colnames(mat), rownames(ann_col_df))
+  ann_sub <- ann_col_df[common_samples, , drop = FALSE]
+  grp_col <- intersect(c("group", "spg", "subtype"), colnames(ann_sub))[1]
+  if (is.na(grp_col)) stop("ann_col_df needs a grouping column ('group', 'spg', or 'subtype').")
+  ann_sub[[grp_col]] <- factor(ann_sub[[grp_col]], levels = c("Controls", "Patients"))
+  ann_sub <- if ("age_y" %in% colnames(ann_sub)) {
+    ann_sub[order(ann_sub[[grp_col]], ann_sub$age_y), , drop = FALSE]
+  } else {
+    ann_sub[order(ann_sub[[grp_col]]), , drop = FALSE]
+  }
+  sub_mat <- mat[daps_ordered, rownames(ann_sub), drop = FALSE]
+  pw_vec <- pathway_annotation[daps_ordered, "Pathway", drop = TRUE]
+  names(pw_vec) <- daps_ordered
+
+  ha_row <- rowAnnotation(
+    Pathway = pw_vec, col = list(Pathway = pathway_colors),
+    show_annotation_name = FALSE,
+    annotation_name_gp = mont_sm,
+    annotation_legend_param = list(Pathway = list(title_gp = mont_sm, labels_gp = mont_sm))
+  )
+
+  col_list <- list(Group = subtype_colors[levels(ann_sub[[grp_col]])])
+  ann_df   <- data.frame(Group = ann_sub[[grp_col]])
+  if ("age_y" %in% colnames(ann_sub)) {
+    ann_df$`Age (years)` <- ann_sub$age_y
+    col_list$`Age (years)` <- age_col_fun
+  }
+  ha_col <- HeatmapAnnotation(
+    df = ann_df, col = col_list, annotation_name_gp = mont_sm,
+    annotation_legend_param = list(
+      Group = list(title_gp = mont_sm, labels_gp = mont_sm),
+      `Age (years)` = list(title_gp = mont_sm, labels_gp = mont_sm, direction = "horizontal")
+    )
+  )
+
+  ht <- Heatmap(
+    t(scale(t(log2(sub_mat + 0.01)))),
+    name = "Z-score", col = hm_col,
+    cluster_columns = !split_by_group,
+    column_split = if (split_by_group) ann_sub[[grp_col]] else NULL,
+    column_gap = unit(2, "mm"),
+    cluster_rows = TRUE, clustering_method_rows = "ward.D2",
+    show_column_names = FALSE,
+    row_names_gp = gpar(fontfamily = "mont", fontsize = 14),
+    column_title_gp = mont_title,
+    top_annotation = ha_col, left_annotation = ha_row, border = FALSE,
+    row_names_max_width = unit(6, "cm"),
+    heatmap_legend_param = list(title = "Z-score", title_gp = mont_sm, labels_gp = mont_sm,
+                                direction = "horizontal")
+  )
+
+  plot_h <- max(6, n_daps * 0.35 + 3)
+  png("CH_heatmap_all_DAPs.tiff", width = 10, height = plot_h, units = "in", res = 300)
+  draw(ht, show_heatmap_legend = FALSE, show_annotation_legend = FALSE)
+  dev.off()
+
+  return(ht)  # undrawn Heatmap object for reuse
+}
+```
+
+```{r heatmap-draw, warning=FALSE}
+ht_all_daps <- plot_all_daps_complexheatmap(res, protein_matrix_final, ann_col, pathway_annotation)
+draw(ht_all_daps, show_heatmap_legend = FALSE, show_annotation_legend = FALSE)
+```
+
+# 6. PCA
+
+PCA is computed once here and reused by every plot below.
+
+```{r pca-compute}
+common_samples <- intersect(colnames(protein_matrix_final), rownames(ann_col))
+expr_pca <- protein_matrix_final[, common_samples]
+meta_pca <- ann_col[common_samples, , drop = FALSE]
+
+complete_samples <- colSums(is.na(expr_pca)) == 0
+expr_pca <- expr_pca[, complete_samples]
+meta_pca <- meta_pca[colnames(expr_pca), , drop = FALSE]
+table(meta_pca$group)
+
+expr_pca_scaled <- scale(log2(t(expr_pca) + 0.01))
+pca_matched <- prcomp(expr_pca_scaled, center = FALSE, scale. = FALSE)
+
+ve <- round(summary(pca_matched)$importance[2, 1:3] * 100, 1)  # % variance, PC1-3
+
+pca_matched_df <- data.frame(
+  hnhx_study_id = rownames(meta_pca),
+  group = factor(meta_pca$group, levels = c("Controls", "Patients")),
+  age_y = meta_pca$age_y,
+  pca_matched$x[, 1:3]
+)
+```
+
+## 6.1 PC1 vs PC2
+
+```{r pca-plot}
+p_pca_matched <- ggplot(pca_matched_df, aes(x = PC1, y = PC2, color = group, fill = group)) +
+  geom_point(size = 2, alpha = 0.85) +
+  stat_ellipse(type = "norm", geom = "polygon", alpha = 0.12, linewidth = 0.6) +
+  scale_color_manual(values = group_colors) +
+  scale_fill_manual(values = group_colors) +
+  labs(
+    title = "PCA \u2014 Matched Cohort (Patients vs. Controls)",
+    subtitle = paste0("n = ", sum(meta_pca$group == "Patients"), " Patients, n = ",
+                      sum(meta_pca$group == "Controls"), " Controls (1:1 matched)"),
+    x = paste0("PC1 (", ve[1], "%)"), y = paste0("PC2 (", ve[2], "%)"),
+    color = "Group", fill = "Group"
+  ) +
+  theme_test(base_size = 20) +
+  theme(
+    plot.title = element_text(family = "mont", size = 32, face = "bold"),
+    plot.subtitle = element_text(family = "mont", size = 24, colour = "grey40"),
+    axis.title = element_text(family = "mont", size = 24, face = "bold"),
+    axis.text = element_text(family = "mont", size = 24, face = "bold"),
+    text = element_text(family = "mont")
+  )
+
+save_and_show(p_pca_matched, "pca_matched_kif1a.png", width = 6, height = 4.5)
+```
+
+## 6.2 PC1 vs PC2 (by age) and PC2 vs PC3 (by group)
+
+```{r pca-facet-fn}
+plot_pca_facets <- function(pca_df, ve, pc_stats = NULL,
+                            base_size = 36, label_size = 32) {
+  pc_num <- function(pc) as.integer(str_extract(pc, "\\d+"))
+
+  get_stat <- function(pc_id) {
+    if (is.null(pc_stats)) return(NULL)
+    idx <- which(pc_stats$pc == pc_id)
+    if (length(idx) == 0) return(NULL)
+    pc_stats[idx[1], ]
+  }
+
+  pc_label <- function(pc_id) {
+    base <- paste0(pc_id, " (", ve[pc_num(pc_id)], "%")
+    row <- get_stat(pc_id)
+    if (is.null(row)) return(paste0(base, ")"))
+    paste0(base, ", ", row$covariate, "-driven", row$sig, ")")
+  }
+
+  base_theme <- theme_test(base_size = base_size) +
+    theme(
+      axis.title = element_text(family = "mont", size = label_size),
+      axis.text  = element_text(family = "mont", size = label_size * 0.8),
+      text = element_text(family = "mont"),
+      legend.title = element_text(family = "mont", size = label_size),
+      legend.text  = element_text(family = "mont", size = label_size * 0.8),
+      legend.position = "none",
+      panel.border = element_rect(color = "grey80", linewidth = 0.4)
+    )
+
+  # Panel 1: PC1 vs PC2, colored by continuous age (group ellipses as grey outlines)
+  p1 <- ggplot(pca_df, aes(x = PC1, y = PC2)) +
+    stat_ellipse(aes(group = group, linetype = group), type = "norm",
+                 color = "grey50", linewidth = 0.6, alpha = 0.8) +
+    geom_point(aes(color = age_y), size = 2, alpha = 0.9) +
+    scale_color_gradient(low = "#fdd49e", high = "#7f0000", name = "Age (y)") +
+    labs(x = pc_label("PC1"), y = pc_label("PC2"), linetype = "Group") +
+    base_theme
+
+  # Panel 2: PC2 vs PC3, colored/filled by group
+  p2 <- ggplot(pca_df, aes(x = PC2, y = PC3, color = group, fill = group)) +
+    geom_point(size = 2, alpha = 0.85) +
+    stat_ellipse(type = "norm", geom = "polygon", alpha = 0.12, linewidth = 0.6) +
+    scale_color_manual(values = group_colors) +
+    scale_fill_manual(values = group_colors) +
+    labs(x = pc_label("PC2"), y = pc_label("PC3"), color = "Group", fill = "Group") +
+    base_theme
+
+  p1 + p2 + plot_layout(nrow = 1)
+}
+```
+
+```{r pca-facet-draw}
+p_pca_matched_facet <- plot_pca_facets(pca_matched_df, ve)
+save_and_show(p_pca_matched_facet, "pca_matched_kif1a_facets.tiff", width = 10, height = 5)
+```
+
+## 6.3 Variance decomposition (ANOVA of PC scores by covariate)
+
+```{r pca-anova}
+pca_meta <- meta_pca %>%
+  as.data.frame() %>%
+  rownames_to_column("hnhx_study_id") %>%
+  mutate(group = factor(group, levels = c("Controls", "Patients")), sex = factor(sex)) %>%
+  left_join(pca_matched_df %>% select(hnhx_study_id, PC1, PC2, PC3), by = "hnhx_study_id")
+
+covariates  <- c("group", "age_y", "sex")
+pcs_to_test <- c("PC1", "PC2", "PC3")
+
+anova_variance <- expand.grid(PC = pcs_to_test, covariate = covariates, stringsAsFactors = FALSE) %>%
+  pmap_dfr(function(PC, covariate) {
+    df_fit <- pca_meta %>% select(all_of(c(PC, covariate))) %>% drop_na()
+    names(df_fit) <- c("pc_score", "predictor")
+    fit <- lm(pc_score ~ predictor, data = df_fit)
+    s <- summary(fit); f <- s$fstatistic
+    tibble(PC = PC, Covariate = covariate, R2 = round(s$r.squared, 4),
+           P_value = if (!is.null(f)) pf(f[1], f[2], f[3], lower.tail = FALSE) else NA_real_,
+           N = nrow(df_fit))
+  }) %>%
+  mutate(
+    P_value = round(P_value, 4),
+    sig = case_when(P_value < 0.001 ~ "***", P_value < 0.01 ~ "**",
+                    P_value < 0.05 ~ "*", P_value < 0.10 ~ "\u2020", TRUE ~ "")
+  ) %>%
+  arrange(PC, desc(R2))
+
+anova_variance
+```
+
+```{r pca-anova-plot}
+p_variance_drivers <- ggplot(anova_variance, aes(x = Covariate, y = PC, fill = R2)) +
+  geom_tile(color = "white", linewidth = 1) +
+  geom_text(aes(label = paste0(R2 * 100, "%\n", sig)), family = "label_font", size = 14, lineheight = 0.85) +
+  scale_fill_gradientn(colors = c("#FAFAF8", "#F5D5CC", "#E8A0A0", "#C9706B", "#9E2A2B"),
+                       limits = c(0, max(anova_variance$R2, 0.3)), name = expression(R^2)) +
+  labs(title = "Variance in PC Scores Explained by Covariate",
+       subtitle = "ANOVA R\u00b2 per PC \u00d7 covariate (matched cohort)", x = NULL, y = NULL) +
+  theme_bw(base_size = 18) +
+  theme(
+    plot.title = element_text(family = "mont", size = 32, face = "bold"),
+    plot.subtitle = element_text(family = "mont", size = 32, colour = "grey40"),
+    text = element_text(family = "mont"), axis.text = element_text(size = 32),
+    panel.grid = element_blank(),
+    legend.text = element_text(family = "label_font", size = 30),
+    legend.title = element_text(family = "label_font", size = 30)
+  )
+
+save_and_show(p_variance_drivers, "pca_variance_drivers_heatmap.png", width = 6, height = 6)
+```
+
+## 6.4 Scree plot
+
+```{r scree-fn}
+plot_scree <- function(pca_obj, n_pc = 10, base_size = 20, label_size = 20,
+                       bar_color = "#a00000") {
+  var_explained <- (pca_obj$sdev^2 / sum(pca_obj$sdev^2)) * 100
+  n_pc <- min(n_pc, length(var_explained))
+
+  scree_df <- tibble(
+    PC = factor(paste0("PC", 1:n_pc), levels = paste0("PC", 1:n_pc)),
+    pct_var = var_explained[1:n_pc],
+    cum_var = cumsum(var_explained)[1:n_pc]
+  )
+
+  # scale cumulative line to the bar axis for a dual-axis look
+  scale_factor <- max(scree_df$pct_var) / 100
+
+  ggplot(scree_df, aes(x = PC, y = pct_var)) +
+    geom_col(fill = bar_color, alpha = 0.85, width = 0.65) +
+    geom_line(aes(y = cum_var * scale_factor, group = 1), color = "grey30", linewidth = 0.8) +
+    geom_point(aes(y = cum_var * scale_factor), color = "grey30", size = 2.5) +
+    geom_text(aes(label = paste0(round(pct_var, 1), "%")),
+              vjust = -0.6, family = "label_font", size = 14, fontface = "bold") +
+    scale_y_continuous(
+      name = "Variance explained (%)",
+      sec.axis = sec_axis(~ . / scale_factor, name = "Cumulative variance explained (%)")
+    ) +
+    labs(x = "Principal Component") +
+    theme_classic(base_size = 18) +
+    theme(
+      text = element_text(family = "label_font"),
+      axis.title = element_text(family = "label_font", size = 40),
+      axis.text  = element_text(family = "label_font", size = 32),
+      axis.title.y.right = element_text(color = "grey30"),
+      axis.text.y.right  = element_text(color = "grey30")
+    )
+}
+```
+
+```{r scree-draw}
+p_scree <- plot_scree(pca_matched, n_pc = 10)
+save_and_show(p_scree, "scree_pca_matched_kif1a.tiff", width = 8, height = 6)
+```
+
+# 7. Diagnostic Performance (ROC) & Panels
+
+```{r roc-helpers}
+build_roc_list_fixed <- function(protein_list, expr_mat, meta_df, group_col = "group") {
+  resp <- factor(meta_df[[group_col]], levels = c("Controls", "Patients"))
+  roc_list <- lapply(protein_list, function(p) {
+    pROC::roc(response = resp, predictor = as.numeric(expr_mat[p, rownames(meta_df)]),
+              levels = c("Controls", "Patients"), direction = "auto", quiet = TRUE)
+  })
+  names(roc_list) <- protein_list
+  roc_list
+}
+
+draw_single_roc_panel <- function(roc_obj, protein_name, col = roc_single_col) {
+  plot(roc_obj, col = col, lwd = 3, main = protein_name,
+       cex.main = 1.4, cex.lab = 1.2, cex.axis = 1.1, legacy.axes = FALSE)
+  legend("bottomright", legend = sprintf("AUC: %.3f", as.numeric(auc(roc_obj))),
+         col = col, lwd = 3, bty = "n", cex = 1.1)
+}
+
+draw_roc_panel <- function(roc_list, title_str, cols = roc_multi_cols) {
+  plot(roc_list[[1]], col = cols[1], lwd = 3, main = title_str,
+       cex.main = 1.4, cex.lab = 1.2, cex.axis = 1.1, legacy.axes = FALSE)
+  if (length(roc_list) > 1) {
+    for (i in 2:length(roc_list)) plot(roc_list[[i]], col = cols[i], lwd = 3, add = TRUE)
+  }
+  leg <- sapply(seq_along(roc_list), function(i)
+    sprintf("%s (AUC: %.3f)", names(roc_list)[i], as.numeric(auc(roc_list[[i]]))))
+  legend("bottomright", legend = leg, col = cols[seq_along(roc_list)], lwd = 3, lty = 1, bty = "n", cex = 1.1)
+}
+
+extract_roc_summary <- function(roc_obj, protein_name) {
+  best <- coords(roc_obj, "best", best.method = "youden",
+                 ret = c("threshold", "sensitivity", "specificity"), transpose = FALSE)
+  if (nrow(best) > 1) best <- best[1, ]
+  ci_auc <- ci.auc(roc_obj)
+  tibble(
+    Protein = protein_name, Cutoff = round(best$threshold, 3),
+    Sensitivity = round(best$sensitivity, 3), Specificity = round(best$specificity, 3),
+    AUC = round(as.numeric(auc(roc_obj)), 3),
+    `AUC 95% CI` = sprintf("%.3f\u2013%.3f", ci_auc[1], ci_auc[3])
+  )
+}
+```
+
+## 7.1 Individual ROC curves for the 10 DAPs
+
+```{r roc-top10}
+roc_top10 <- build_roc_list_fixed(daps, protein_matrix_final, ann_col)
+
+png("roc_top10_proteins.png", width = 20, height = 10, units = "in", res = 300)
+par(mfrow = c(2, 5), family = "mont", mar = c(4.5, 4.5, 3, 1), pty = "s")
+walk(names(roc_top10), ~ draw_single_roc_panel(roc_top10[[.x]], .x))
+dev.off()
+
+par(mfrow = c(2, 5), family = "mont", mar = c(4.5, 4.5, 3, 1), pty = "s")
+walk(names(roc_top10), ~ draw_single_roc_panel(roc_top10[[.x]], .x))
+par(mfrow = c(1, 1))
+```
+
+```{r roc-top10-summary}
+roc_summary_tbl <- map_dfr(names(roc_top10), ~ extract_roc_summary(roc_top10[[.x]], .x)) %>%
+  arrange(desc(AUC))
+roc_summary_tbl
+
+roc_ft <- flextable(roc_summary_tbl) %>%
+  set_header_labels(Protein = "Protein", Cutoff = "Cutoff", Sensitivity = "Sensitivity",
+                    Specificity = "Specificity", AUC = "AUC", `AUC 95% CI` = "AUC (95% CI)") %>%
+  fontsize(size = 10, part = "all") %>% font(fontname = "Montserrat", part = "all") %>%
+  bold(part = "header") %>% autofit() %>% theme_booktabs()
+
+read_docx() %>%
+  body_add_par("ROC Summary: Top 10 Proteins (Patients vs. Controls)", style = "heading 1") %>%
+  body_add_flextable(roc_ft) %>%
+  print(target = "roc_summary_table.docx")
+```
+
+## 7.2 Elastic net restricted to the 10 DAPs
+
+```{r en-daps-setup}
+en_daps_df <- as.data.frame(t(protein_matrix_final[daps, rownames(ann_col)])) %>%
+  mutate(sampleID = rownames(ann_col)) %>%
+  left_join(
+    ann_col %>% as.data.frame() %>% rownames_to_column("sampleID") %>%
+      select(sampleID, group, age_y, sex),
+    by = "sampleID"
+  ) %>%
+  drop_na(all_of(daps), group, age_y, sex)
+
+x_proteins_daps   <- log2(as.matrix(en_daps_df[, daps]) + 0.01)
+x_covariates_daps <- model.matrix(~ age_y + sex, data = en_daps_df)[, -1, drop = FALSE]
+x_en_daps <- cbind(x_covariates_daps, x_proteins_daps)
+y_en_daps <- as.numeric(factor(en_daps_df$group, levels = c("Controls", "Patients"))) - 1
+
+# 0 = unpenalized (age, sex always retained); 1 = normal elastic-net penalty (the 10 DAPs)
+penalty_factor_en_daps <- c(rep(0, ncol(x_covariates_daps)), rep(1, ncol(x_proteins_daps)))
+names(penalty_factor_en_daps) <- colnames(x_en_daps)
+penalty_factor_en_daps
+```
+
+```{r en-daps-alpha}
+set.seed(42)
+n_folds <- 10
+foldid_daps <- sample(rep(seq_len(n_folds), length.out = length(y_en_daps)))
+alpha_grid <- seq(0, 1, by = 0.1)
+
+alpha_search_daps <- map_dfr(alpha_grid, function(a) {
+  cv_fit <- cv.glmnet(x_en_daps, y_en_daps, family = "binomial", alpha = a,
+                      foldid = foldid_daps, penalty.factor = penalty_factor_en_daps,
+                      type.measure = "deviance")
+  tibble(
+    alpha         = a,
+    lambda_min    = cv_fit$lambda.min,
+    cvm_min       = min(cv_fit$cvm),
+    lambda_1se    = cv_fit$lambda.1se,
+    cvm_1se       = cv_fit$cvm[cv_fit$lambda == cv_fit$lambda.1se],
+    n_nonzero_min = sum(coef(cv_fit, s = "lambda.min")[-1, 1] != 0),
+    n_nonzero_1se = sum(coef(cv_fit, s = "lambda.1se")[-1, 1] != 0)
+  )
+})
+
+alpha_search_daps %>% arrange(cvm_min)
+
+best_alpha_daps <- alpha_search_daps %>% arrange(cvm_min) %>% slice(1) %>% pull(alpha)
+best_alpha_daps
+```
+
+Sensitivity check: the same alpha search without age/sex covariates.
+
+```{r en-daps-alpha-noadj}
+x_proteins_only <- log2(as.matrix(en_daps_df[, daps]) + 0.01)
+
+alpha_search_daps_noadj <- map_dfr(alpha_grid, function(a) {
+  cv_fit <- cv.glmnet(x_proteins_only, y_en_daps, family = "binomial", alpha = a,
+                      foldid = foldid_daps, type.measure = "deviance")
+  tibble(
+    alpha         = a,
+    lambda_min    = cv_fit$lambda.min,
+    cvm_min       = min(cv_fit$cvm),
+    lambda_1se    = cv_fit$lambda.1se,
+    cvm_1se       = cv_fit$cvm[cv_fit$lambda == cv_fit$lambda.1se],
+    n_nonzero_min = sum(coef(cv_fit, s = "lambda.min")[-1, 1] != 0),
+    n_nonzero_1se = sum(coef(cv_fit, s = "lambda.1se")[-1, 1] != 0)
+  )
+})
+
+alpha_search_daps_noadj %>% arrange(cvm_min)
+
+best_alpha_daps_noadj <- alpha_search_daps_noadj %>% arrange(cvm_min) %>% slice(1) %>% pull(alpha)
+best_alpha_daps_noadj
+```
+
+```{r en-daps-fit}
+cv_en_daps <- cv.glmnet(x_en_daps, y_en_daps, family = "binomial", alpha = best_alpha_daps,
+                        foldid = foldid_daps, penalty.factor = penalty_factor_en_daps,
+                        type.measure = "deviance")
+
+extract_en_daps_result <- function(cv_fit, lambda_choice, x_mat, y_vec, protein_names) {
+  s_val <- if (lambda_choice == "lambda.min") cv_fit$lambda.min else cv_fit$lambda.1se
+  pred  <- as.numeric(predict(cv_fit, newx = x_mat, s = s_val, type = "response"))
+  coefs <- coef(cv_fit, s = s_val)
+  selected <- setdiff(rownames(coefs)[coefs[, 1] != 0], "(Intercept)")
+  selected_proteins <- intersect(selected, protein_names)
+
+  roc_obj <- roc(y_vec, pred, levels = c(0, 1), direction = "auto", quiet = TRUE)
+  ci_obj  <- ci.auc(roc_obj)
+
+  list(
+    lambda_choice = lambda_choice, lambda_value = s_val,
+    n_selected_proteins = length(selected_proteins), selected_proteins = selected_proteins,
+    auc = as.numeric(auc(roc_obj)), auc_ci = ci_obj, roc_obj = roc_obj,
+    coefs_df = data.frame(term = selected, coef = as.numeric(coefs[selected, 1])) %>%
+      arrange(desc(abs(coef)))
+  )
+}
+
+res_en_daps_min <- extract_en_daps_result(cv_en_daps, "lambda.min", x_en_daps, y_en_daps, daps)
+res_en_daps_1se <- extract_en_daps_result(cv_en_daps, "lambda.1se", x_en_daps, y_en_daps, daps)
+
+cat(sprintf(
+  "[Elastic net, 10 DAPs, alpha = %.1f] (apparent AUC, in-sample)\n  lambda.min: %d proteins (%s) | AUC: %.3f (95%% CI: %.3f-%.3f)\n  lambda.1se: %d proteins (%s) | AUC: %.3f (95%% CI: %.3f-%.3f)\n",
+  best_alpha_daps,
+  res_en_daps_min$n_selected_proteins, paste(res_en_daps_min$selected_proteins, collapse = ", "),
+  res_en_daps_min$auc, res_en_daps_min$auc_ci[1], res_en_daps_min$auc_ci[3],
+  res_en_daps_1se$n_selected_proteins, paste(res_en_daps_1se$selected_proteins, collapse = ", "),
+  res_en_daps_1se$auc, res_en_daps_1se$auc_ci[1], res_en_daps_1se$auc_ci[3]
+))
+
+write.csv(res_en_daps_min$coefs_df, "elasticnet_daps_selected_lambdamin.csv", row.names = FALSE)
+write.csv(res_en_daps_1se$coefs_df, "elasticnet_daps_selected_lambda1se.csv", row.names = FALSE)
+```
+
+```{r en-daps-roc}
+draw_en_daps_roc <- function() {
+  par(family = "mont", mar = c(4.5, 4.5, 3, 1), pty = "s")
+  plot(res_en_daps_min$roc_obj, col = roc_panel_col, lwd = 3,
+       main = paste0("Elastic Net (10 DAPs, \u03b1 = ", best_alpha_daps, "): lambda.min vs. lambda.1se"),
+       cex.main = 1.3, cex.lab = 1.2, cex.axis = 1.1, legacy.axes = FALSE)
+  plot(res_en_daps_1se$roc_obj, col = roc_single_col, lwd = 3, lty = 2, add = TRUE)
+  legend("bottomright",
+         legend = c(sprintf("lambda.min (AUC: %.3f, n=%d)", res_en_daps_min$auc, res_en_daps_min$n_selected_proteins),
+                    sprintf("lambda.1se (AUC: %.3f, n=%d)", res_en_daps_1se$auc, res_en_daps_1se$n_selected_proteins)),
+         col = c(roc_panel_col, roc_single_col), lwd = 3, lty = c(1, 2), bty = "n", cex = 1.0)
+}
+
+png("roc_elasticnet_daps_min_vs_1se.png", width = 6.5, height = 6.5, units = "in", res = 300)
+draw_en_daps_roc()
+dev.off()
+
+draw_en_daps_roc()
+```
+
+### 7.2.1 Bootstrap stability selection
+
+```{r stability-fn}
+run_stability_bootstrap <- function(x_mat, y_vec, group_vec, penalty_factor, alpha,
+                                    protein_names, lambda_choice = "lambda.1se",
+                                    n_boot = 2000, seed = 42) {
+  set.seed(seed)
+  group_idx <- split(seq_along(y_vec), group_vec)
+  boot_results <- vector("list", n_boot)
+
+  for (b in seq_len(n_boot)) {
+    boot_idx <- unlist(lapply(group_idx, function(idx) sample(idx, length(idx), replace = TRUE)))
+    x_boot <- x_mat[boot_idx, , drop = FALSE]
+    y_boot <- y_vec[boot_idx]
+    if (length(unique(y_boot)) < 2) next
+
+    fit_boot <- tryCatch(
+      cv.glmnet(x_boot, y_boot, family = "binomial", alpha = alpha,
+                nfolds = 10, type.measure = "deviance", penalty.factor = penalty_factor),
+      error = function(e) NULL
+    )
+    if (is.null(fit_boot)) next
+
+    s_val <- if (lambda_choice == "lambda.min") fit_boot$lambda.min else fit_boot$lambda.1se
+    coefs_boot <- as.numeric(coef(fit_boot, s = s_val))
+    names(coefs_boot) <- rownames(coef(fit_boot, s = s_val))
+    boot_results[[b]] <- coefs_boot[protein_names]
+  }
+
+  boot_mat <- do.call(rbind, boot_results)
+
+  stability_df <- map_dfr(protein_names, function(p) {
+    co <- boot_mat[, p]
+    selected <- co != 0
+    sel_freq <- mean(selected)
+    if (sum(selected) > 0) {
+      signs <- sign(co[selected])
+      majority_sign <- names(sort(table(signs), decreasing = TRUE))[1]
+      dir_consistency <- mean(signs == as.numeric(majority_sign))
+    } else {
+      dir_consistency <- NA_real_
+    }
+    tibble(
+      protein = p, selection_freq = sel_freq, direction_consistency = dir_consistency,
+      coef_median_selected = if (sum(selected) > 0) median(co[selected]) else NA_real_,
+      coef_iqr_lo_selected = if (sum(selected) > 0) quantile(co[selected], 0.25) else NA_real_,
+      coef_iqr_hi_selected = if (sum(selected) > 0) quantile(co[selected], 0.75) else NA_real_,
+      coef_mean_all = mean(co), coef_sd_all = sd(co)
+    )
+  }) %>% arrange(desc(selection_freq), desc(abs(coef_median_selected)))
+
+  list(boot_mat = boot_mat, stability_df = stability_df, n_valid = nrow(boot_mat))
+}
+```
+
+```{r stability-run}
+boot_daps_min <- run_stability_bootstrap(x_en_daps, y_en_daps, en_daps_df$group,
+                                         penalty_factor_en_daps, best_alpha_daps, daps,
+                                         lambda_choice = "lambda.min", n_boot = 2000)
+boot_daps_1se <- run_stability_bootstrap(x_en_daps, y_en_daps, en_daps_df$group,
+                                         penalty_factor_en_daps, best_alpha_daps, daps,
+                                         lambda_choice = "lambda.1se", n_boot = 2000)
+
+boot_daps_min$n_valid
+boot_daps_min$stability_df
+write.csv(boot_daps_min$stability_df, "elasticnet_daps_stability_lambdamin_2000boot.csv", row.names = FALSE)
+
+boot_daps_1se$n_valid
+boot_daps_1se$stability_df
+write.csv(boot_daps_1se$stability_df, "elasticnet_daps_stability_lambda1se_2000boot.csv", row.names = FALSE)
+```
+
+```{r stability-plot}
+direction_colors <- c("Up in Patients" = "#A8433D", "Down in Patients" = "#355E82")
+
+make_stability_plot_df <- function(stability_df) {
+  stability_df %>%
+    mutate(
+      direction = case_when(
+        is.na(coef_median_selected) ~ NA_character_,
+        coef_median_selected > 0    ~ "Up in Patients",
+        coef_median_selected < 0    ~ "Down in Patients"
+      ),
+      protein = fct_reorder(protein, selection_freq)
+    )
+}
+
+plot_stability <- function(stability_plot_df, title_suffix = "") {
+  ggplot(stability_plot_df, aes(x = selection_freq, y = protein, color = direction)) +
+    geom_segment(aes(x = 0, xend = selection_freq, y = protein, yend = protein),
+                 linewidth = 0.7, alpha = 0.6) +
+    geom_point(aes(size = direction_consistency), alpha = 0.9) +
+    geom_vline(xintercept = 0.6, linetype = "dashed", color = "grey40", linewidth = 0.8) +
+    scale_color_manual(values = direction_colors, name = NULL, na.value = "grey70") +
+    scale_size_continuous(range = c(2, 6), name = "Direction consistency", labels = scales::percent) +
+    scale_x_continuous(limits = c(0, 1), labels = scales::percent, expand = expansion(mult = c(0.1, 0.1))) +
+    guides(
+      color = guide_legend(nrow = 1, byrow = TRUE, override.aes = list(size = 4)),
+      size  = guide_legend(nrow = 1, byrow = TRUE)
+    ) +
+    labs(
+      title = paste0("Bootstrap Stability Selection (10 DAPs, 2000 iterations)", title_suffix),
+      x = "Selection frequency (% of bootstraps)",
+      y = NULL
+    ) +
+    theme_bw(base_size = 14, base_family = "mont") +
+    theme(
+      plot.title = element_text(face = "bold", size = 0),
+      axis.text = element_text(size = 32),
+      axis.title = element_text(size = 36),
+      legend.text = element_text(size = 32),
+      legend.title = element_text(size = 32),
+      panel.grid.minor = element_blank(),
+      panel.grid.major.y = element_blank(),
+      legend.position = "none"
+    )
+}
+
+# lambda.1se (primary)
+stability_plot_df_1se <- make_stability_plot_df(boot_daps_1se$stability_df)
+p_stability_1se <- plot_stability(stability_plot_df_1se, " \u2014 lambda.1se")
+save_and_show(p_stability_1se, "elasticnet_daps_stability_plot_1se.png", width = 6, height = 5)
+
+# lambda.min (sensitivity comparison)
+stability_plot_df_min <- make_stability_plot_df(boot_daps_min$stability_df)
+p_stability_min <- plot_stability(stability_plot_df_min, " \u2014 lambda.min")
+save_and_show(p_stability_min, "elasticnet_daps_stability_plot_min.png", width = 10, height = 4)
+```
+
+## 7.3 Elastic net using ALL proteins on the panel
+
+Unlike Section 7.2 (restricted to the 10 pre-selected DAPs), this uses every protein in
+`protein_matrix_final` as a candidate predictor and tunes the elastic-net mixing parameter
+(`alpha`) by cross-validated deviance. `alpha = 0` is ridge, `alpha = 1` is LASSO; values in
+between let correlated proteins enter/leave the model together. Age and sex are included as
+unpenalized covariates.
+
+```{r elasticnet-setup}
+all_proteins <- rownames(protein_matrix_final)
+length(all_proteins)   # confirm this matches the expected number of QC-passed analytes
+
+en_df <- as.data.frame(t(protein_matrix_final[all_proteins, rownames(ann_col)])) %>%
+  mutate(sampleID = rownames(ann_col)) %>%
+  left_join(
+    ann_col %>% as.data.frame() %>% rownames_to_column("sampleID") %>%
+      select(sampleID, group, age_y, sex),
+    by = "sampleID"
+  ) %>%
+  drop_na(all_of(all_proteins), group, age_y, sex)  # glmnet cannot handle NA predictors
+
+x_proteins   <- log2(as.matrix(en_df[, all_proteins]) + 0.01)
+x_covariates <- model.matrix(~ age_y + sex, data = en_df)[, -1, drop = FALSE]
+x_en <- cbind(x_covariates, x_proteins)
+y_en <- as.numeric(factor(en_df$group, levels = c("Controls", "Patients"))) - 1
+
+# 0 = unpenalized (always retained: age, sex); 1 = normal elastic-net penalty (proteins)
+penalty_factor_en <- c(rep(0, ncol(x_covariates)), rep(1, ncol(x_proteins)))
+names(penalty_factor_en) <- colnames(x_en)
+penalty_factor_en
+```
+
+```{r elasticnet-tune-alpha}
+# Hold CV folds fixed across alpha values so the comparison is apples-to-apples
+set.seed(42)
+n_folds <- 10
+foldid  <- sample(rep(seq_len(n_folds), length.out = length(y_en)))
+
+alpha_grid <- seq(0.1, 0.9, by = 0.1)
+
+alpha_search <- map_dfr(alpha_grid, function(a) {
+  cv_fit <- cv.glmnet(x_en, y_en, family = "binomial", alpha = a, foldid = foldid,
+                      type.measure = "deviance")
+  tibble(alpha = a, cvm_min = min(cv_fit$cvm), lambda_min = cv_fit$lambda.min)
+})
+
+alpha_search %>% arrange(cvm_min)
+
+best_alpha <- alpha_search %>% arrange(cvm_min) %>% slice(1) %>% pull(alpha)
+best_alpha
+```
+
+```{r elasticnet-fit}
+cv_en <- cv.glmnet(x_en, y_en, family = "binomial", alpha = best_alpha, foldid = foldid,
+                   type.measure = "deviance")
+
+pred_en <- as.numeric(predict(cv_en, newx = x_en, s = "lambda.1se", type = "response"))
+coefs_en <- coef(cv_en, s = "lambda.1se")
+selected_en <- setdiff(rownames(coefs_en)[coefs_en[, 1] != 0], "(Intercept)")
+selected_en_proteins <- intersect(selected_en, all_proteins)  # exclude age/sex
+
+roc_en <- roc(y_en, pred_en, levels = c(0, 1), direction = "auto", quiet = TRUE)
+auc_en <- auc(roc_en)
+auc_en_ci <- ci.auc(roc_en)
+
+cat(sprintf(
+  "[Elastic net, all %d proteins, alpha = %.1f] Proteins selected: %d | Apparent AUC (in-sample): %.3f (95%% CI: %.3f-%.3f)\n",
+  length(all_proteins), best_alpha, length(selected_en_proteins), auc_en, auc_en_ci[1], auc_en_ci[3]
+))
+
+en_selected_df <- data.frame(protein = selected_en, coef = as.numeric(coefs_en[selected_en, 1])) %>%
+  arrange(desc(abs(coef)))
+write.csv(en_selected_df, "elasticnet_selected_proteins_all.csv", row.names = FALSE)
+en_selected_df
+```
+
+```{r elasticnet-roc-plot}
+draw_en_roc <- function() {
+  par(family = "mont", mar = c(4.5, 4.5, 3, 1), pty = "s")
+  plot(roc_en, col = roc_panel_col, lwd = 3,
+       main = paste0("Elastic Net (all proteins, \u03b1 = ", best_alpha, "): Patients vs. Controls"),
+       cex.main = 1.3, cex.lab = 1.2, cex.axis = 1.1, legacy.axes = FALSE)
+  legend("bottomright", legend = sprintf("Combined AUC: %.3f", auc_en),
+         col = roc_panel_col, lwd = 3, bty = "n", cex = 1.1)
+}
+
+png("roc_elasticnet_all_proteins.png", width = 6, height = 6, units = "in", res = 300)
+draw_en_roc()
+dev.off()
+
+draw_en_roc()
+```
+
+### 7.3.1 Bootstrap stability selection
+
+```{r elasticnet-bootstrap}
+boot_all <- run_stability_bootstrap(x_en, y_en, en_df$group, penalty_factor_en, best_alpha,
+                                    all_proteins, lambda_choice = "lambda.1se",
+                                    n_boot = 1000, seed = 42)
+boot_all$n_valid
+
+stability_df <- boot_all$stability_df %>%
+  mutate(in_final_model = protein %in% selected_en_proteins)
+
+write.csv(stability_df, "elasticnet_stability_selection_all.csv", row.names = FALSE)
+stability_df
+```
+
+## 7.4 Amyloid/Tau ratio panel (Abeta40, Abeta42, pTau217)
+
+```{r ratio-panel}
+ratio_ids <- intersect(colnames(protein_matrix_final), rownames(ann_col))
+
+ratio_df <- data.frame(
+  sampleID = ratio_ids,
+  Abeta42  = as.numeric(protein_matrix_final["Abeta42", ratio_ids]),
+  Abeta40  = as.numeric(protein_matrix_final["Abeta40", ratio_ids]),
+  pTau217  = as.numeric(protein_matrix_final["pTau217", ratio_ids])
+) %>%
+  mutate(
+    abeta42_40   = Abeta42 / Abeta40,
+    ptau_abeta40 = pTau217 / Abeta40,
+    ptau_abeta42 = pTau217 / Abeta42
+  ) %>%
+  left_join(ann_col %>% as.data.frame() %>% rownames_to_column("sampleID") %>% select(sampleID, group),
+            by = "sampleID") %>%
+  mutate(group = factor(group, levels = c("Controls", "Patients")))
+
+y_bin <- as.numeric(ratio_df$group) - 1
+
+roc_abeta_ratio <- roc(ratio_df$group, ratio_df$abeta42_40, levels = c("Controls", "Patients"),
+                       direction = "auto", quiet = TRUE)
+
+fit_ptau40 <- glm(group ~ pTau217 + Abeta40, data = ratio_df, family = "binomial")
+ratio_df$pred_ptau40 <- predict(fit_ptau40, type = "response")
+roc_ptau40 <- roc(ratio_df$group, ratio_df$pred_ptau40, levels = c("Controls", "Patients"),
+                  direction = "auto", quiet = TRUE)
+
+fit_ptau42 <- glm(group ~ pTau217 + Abeta42, data = ratio_df, family = "binomial")
+ratio_df$pred_ptau42 <- predict(fit_ptau42, type = "response")
+roc_ptau42 <- roc(ratio_df$group, ratio_df$pred_ptau42, levels = c("Controls", "Patients"),
+                  direction = "auto", quiet = TRUE)
+
+x_raw <- as.matrix(ratio_df %>% select(Abeta42, Abeta40, pTau217))
+set.seed(42)
+cv_panel_raw <- cv.glmnet(x_raw, y_bin, family = "binomial", alpha = 1, nfolds = 10)
+pred_panel_raw <- as.numeric(predict(cv_panel_raw, newx = x_raw, s = "lambda.min", type = "response"))
+coefs_panel_raw <- coef(cv_panel_raw, s = "lambda.min")
+selected_raw <- setdiff(rownames(coefs_panel_raw)[coefs_panel_raw[, 1] != 0], "(Intercept)")
+
+ratio_df$panel_pred <- pred_panel_raw
+roc_panel <- roc(ratio_df$group, ratio_df$panel_pred, levels = c("Controls", "Patients"),
+                 direction = "auto", quiet = TRUE)
+
+cat(sprintf("[3-analyte panel] Retained: %s | AUC: %.3f\n",
+            paste(selected_raw, collapse = ", "), as.numeric(auc(roc_panel))))
+```
+
+```{r ratio-plot}
+ratio_roc_list <- list("Abeta42/40 (ratio)"     = roc_abeta_ratio,
+                       "pTau + Abeta40 (panel)" = roc_ptau40,
+                       "pTau + Abeta42 (panel)" = roc_ptau42)
+
+leg_labels <- c(
+  sapply(seq_along(ratio_roc_list), function(i)
+    sprintf("%s (AUC: %.3f)", names(ratio_roc_list)[i], as.numeric(auc(ratio_roc_list[[i]])))),
+  sprintf("pTau217 + Abeta40 + Abeta42 (AUC: %.3f)", as.numeric(auc(roc_panel)))
+)
+
+draw_ratio_roc <- function() {
+  par(family = "mont", mar = c(4.5, 4.5, 3, 1), pty = "s")
+  plot(ratio_roc_list[[1]], col = roc_multi_cols[1], lwd = 3,
+       cex.main = 1.3, cex.lab = 1.2, cex.axis = 1.1, legacy.axes = FALSE)
+  for (i in 2:length(ratio_roc_list)) plot(ratio_roc_list[[i]], col = roc_multi_cols[i], lwd = 3, add = TRUE)
+  plot(roc_panel, col = roc_panel_col, lwd = 3, lty = 2, add = TRUE)
+  legend("bottomright", legend = leg_labels, col = c(roc_multi_cols, roc_panel_col),
+         lwd = 3, lty = c(1, 1, 1, 2), bty = "n", cex = 0.95)
+}
+
+png("roc_ratios_panel.png", width = 6.5, height = 6.5, units = "in", res = 300)
+draw_ratio_roc()
+dev.off()
+
+draw_ratio_roc()
+
+ratio_summary_tbl <- bind_rows(
+  extract_roc_summary(roc_abeta_ratio, "Abeta42/40 (ratio)"),
+  extract_roc_summary(roc_ptau40, "pTau + Abeta40 (panel)"),
+  extract_roc_summary(roc_ptau42, "pTau + Abeta42 (panel)"),
+  extract_roc_summary(roc_panel, "pTau217 + Abeta40 + Abeta42")
+) %>% arrange(desc(AUC))
+
+ratio_summary_tbl
+write.csv(ratio_summary_tbl, "roc_ratios_panel_summary.csv", row.names = FALSE)
+```
+
+## 7.5 AUC forest plot: individual DAPs + combined panels
+
+```{r auc-combined}
+auc_top10_df <- map_dfr(names(roc_top10), function(prot) {
+  roc_obj <- roc_top10[[prot]]
+  ci_obj  <- ci.auc(roc_obj)
+  best <- coords(roc_obj, "best", best.method = "youden",
+                 ret = c("threshold", "sensitivity", "specificity"), transpose = FALSE)
+  if (nrow(best) > 1) best <- best[1, ]
+  tibble(
+    protein     = prot,
+    auc         = as.numeric(ci_obj[2]),
+    ci_lower    = as.numeric(ci_obj[1]),
+    ci_upper    = as.numeric(ci_obj[3]),
+    cutoff      = round(best$threshold, 3),
+    sensitivity = round(best$sensitivity, 3),
+    specificity = round(best$specificity, 3)
+  )
+}) %>%
+  arrange(desc(auc)) %>%
+  mutate(protein = factor(protein, levels = protein))
+
+auc_top10_df
+write.csv(auc_top10_df, "auc_top10_proteins_ci.csv", row.names = FALSE)
+
+panel_auc_list <- list(
+  "Abeta42/40 Ratio"  = roc_abeta_ratio,
+  "pTau217 + Abeta40" = roc_ptau40,
+  "pTau217 + Abeta42" = roc_ptau42,
+  "Amyloid/Tau Panel" = roc_panel
+)
+
+auc_panels_df <- map_dfr(names(panel_auc_list), function(nm) {
+  ci_obj <- ci.auc(panel_auc_list[[nm]])
+  tibble(
+    protein = nm, auc = as.numeric(ci_obj[2]),
+    ci_lower = as.numeric(ci_obj[1]), ci_upper = as.numeric(ci_obj[3]),
+    cutoff = NA_real_, sensitivity = NA_real_, specificity = NA_real_,
+    type = "Combined panel"
+  )
+})
+
+auc_combined_df <- bind_rows(
+  auc_top10_df %>% mutate(protein = as.character(protein), type = "Individual protein"),
+  auc_panels_df
+) %>%
+  arrange(desc(auc)) %>%
+  mutate(protein = factor(protein, levels = protein))
+
+write.csv(auc_combined_df, "auc_top10_plus_panels_ci.csv", row.names = FALSE)
+auc_combined_df
+```
+
+```{r auc-combined-forest}
+panel_pt_colors <- c("Individual protein" = "grey45", "Combined panel" = "#e08c00")
+
+p_auc_combined_forest <- ggplot(auc_combined_df, aes(x = auc, y = fct_rev(protein), color = type)) +
+  geom_vline(xintercept = 0.5, linetype = "dashed", colour = "grey60") +
+  geom_errorbarh(aes(xmin = ci_lower, xmax = ci_upper), height = 0.15, linewidth = 0.6) +
+  geom_point(size = 3.8) +
+  geom_text(aes(label = sprintf("AUC %.3f (%.3f\u2013%.3f)", auc, ci_lower, ci_upper)),
+            hjust = 1, vjust = 2, size = 12, family = "mont", colour = "grey20",
+            show.legend = FALSE) +
+  scale_color_manual(values = panel_pt_colors, name = NULL) +
+  scale_x_continuous(limits = c(0.45, 1.05), breaks = seq(0.4, 1, 0.1)) +
+  labs(x = "Area Under the Curve (AUC)", y = NULL) +
+  theme_bw(base_size = 14, base_family = "mont") +
+  theme(
+    panel.border = element_rect(colour = "black"),
+    panel.grid.major.y = element_blank(),
+    panel.grid.minor = element_blank(),
+    axis.title.x = element_text(size = 40, margin = margin(t = 10)),
+    axis.text.y = element_text(size = 34),
+    axis.text.x = element_text(size = 34),
+    legend.position = "bottom",
+    legend.text = element_text(size = 32)
+  )
+
+save_and_show(p_auc_combined_forest, "forest_auc_top10_plus_panels.png", width = 7, height = nrow(auc_combined_df) * 0.5 + 3)
+```
+
+# 8. Clinical Severity (SPRS) Analysis
+
+## 8.1 Demographics (patients)
+
+```{r table1-patients}
+demographics <- patient_metadata %>%
+  summarise(
+    n = n(),
+    mean_age   = round(mean(age_y_corrected, na.rm = TRUE), 2),
+    sd_age     = round(sd(age_y_corrected, na.rm = TRUE), 2),
+    min_age    = round(min(age_y_corrected, na.rm = TRUE), 2),
+    max_age    = round(max(age_y_corrected, na.rm = TRUE), 2),
+    median_age = round(median(age_y_corrected, na.rm = TRUE), 2),
+    q1_age     = round(quantile(age_y_corrected, 0.25, na.rm = TRUE), 2),
+    q3_age     = round(quantile(age_y_corrected, 0.75, na.rm = TRUE), 2),
+    male_count = sum(participant_sex.factor == "Male", na.rm = TRUE),
+    mean_sprs  = mean(total_score, na.rm = TRUE),
+    sd_sprs    = round(sd(total_score, na.rm = TRUE), 2)
+  )
+
+kable(demographics, caption = "Table 1: Patient demographics")
+
+# Add SPRS onto ann_col for downstream sections
+ann_col <- ann_col %>%
+  as.data.frame() %>%
+  rownames_to_column("hnhx_study_id") %>%
+  left_join(patient_metadata %>% select(hnhx_study_id, total_score), by = "hnhx_study_id") %>%
+  column_to_rownames("hnhx_study_id")
+
+sum(!is.na(ann_col$total_score))  # should equal n patients with SPRS
+```
+
+## 8.2 SPRS distribution
+
+```{r sprs-dist}
+sprs_dist_df <- patient_metadata %>% filter(!is.na(total_score))
+
+sprs_summary <- sprs_dist_df %>%
+  summarise(n = n(), mean = mean(total_score), sd = sd(total_score),
+            median = median(total_score), min = min(total_score), max = max(total_score))
+sprs_summary
+
+p_sprs_dist <- ggplot(sprs_dist_df, aes(x = total_score)) +
+  geom_histogram(aes(y = after_stat(density)), binwidth = 1, fill = "grey30", alpha = 0.55,
+                 color = "white", linewidth = 0.3) +
+  geom_density(color = "#a00000", linewidth = 1, alpha = 0.8) +
+  geom_vline(xintercept = sprs_summary$mean, linetype = "dashed", color = "grey30", linewidth = 0.6) +
+  annotate("text", x = sprs_summary$mean, y = Inf, label = paste0("Mean = ", round(sprs_summary$mean, 1)),
+           vjust = 1.5, hjust = -0.1, family = "mont", size = 5, color = "grey30") +
+  scale_x_continuous(breaks = seq(0, 52, by = 4), limits = c(0, 52)) +
+  labs(title = "Distribution of SPRS Scores",
+       subtitle = paste0("n = ", sprs_summary$n, " Patients \u00b7 Mean = ", round(sprs_summary$mean, 1),
+                         " \u00b1 ", round(sprs_summary$sd, 1), " \u00b7 Median = ", round(sprs_summary$median, 1),
+                         " \u00b7 Range: ", sprs_summary$min, "\u2013", sprs_summary$max),
+       x = "SPRS Total Score", y = "Density") +
+  theme_bw(base_size = 16, base_family = "mont") +
+  theme(plot.title = element_text(face = "bold", size = 30),
+        plot.subtitle = element_text(size = 24, colour = "grey40"),
+        panel.grid.minor = element_blank(),
+        axis.title = element_text(face = "bold", size = 20), axis.text = element_text(size = 20))
+
+save_and_show(p_sprs_dist, "sprs_distribution.png", width = 8, height = 5.5)
+
+shapiro.test(patient_metadata$total_score)
+
+base_fit <- lm(total_score ~ age_y_corrected + sex, data = patient_metadata)
+shapiro.test(residuals(base_fit))
+par(mfrow = c(2, 2), family = "mont")
+plot(base_fit)
+par(mfrow = c(1, 1))
+```
+
+## 8.3 Protein abundance by group (half-violin + box, all DAPs)
+
+```{r scatter-df}
+scatter_df <- protein_matrix_final[daps, rownames(ann_col)] %>%
+  as.data.frame() %>%
+  rownames_to_column("protein") %>%
+  pivot_longer(-protein, names_to = "sampleID", values_to = "value") %>%
+  mutate(value = as.numeric(value), log2_value = log2(value + 0.01)) %>%
+  left_join(ann_col %>% as.data.frame() %>% rownames_to_column("sampleID") %>%
+              select(sampleID, group, age_y),
+            by = "sampleID") %>%
+  mutate(group = factor(group, levels = c("Controls", "Patients")))
+
+protein_order <- res %>%
+  as.data.frame() %>% rownames_to_column("protein") %>%
+  filter(protein %in% daps) %>% arrange(desc(abs(logFC))) %>% pull(protein)
+
+scatter_df <- scatter_df %>% mutate(protein = factor(protein, levels = protein_order))
+```
+
+```{r violin-plot, warning=FALSE}
+p_facet_bv <- ggplot(scatter_df, aes(x = group, y = log2_value, fill = group, color = group)) +
+  geom_half_violin(side = "l", trim = TRUE, alpha = 0.6, colour = NA) +
+  geom_boxplot(width = 0.2, outlier.shape = NA, color = "grey20", alpha = 0.7, linewidth = 0.7) +
+  facet_wrap(~ protein, scales = "free_y", ncol = 5) +
+  scale_color_manual(values = group_colors, name = NULL) +
+  scale_fill_manual(values = group_colors, name = NULL) +
+  stat_compare_means(method = "wilcox.test", label = "p.format",
+                     label.x.npc = 0.9, label.y.npc = 1, hjust = 1, vjust = 0.7,
+                     size = 14, family = "mont", color = "grey20") +
+  labs(x = NULL, y = expression(log[2]*"(Quantified Value)")) +
+  theme_bw(base_size = 20, base_family = "mont") +
+  theme(
+    legend.position = "none",
+    strip.text = element_text(face = "bold", size = 40, color = "grey15"),
+    strip.background = element_rect(fill = "grey93", color = NA),
+    panel.grid.minor = element_blank(), panel.grid.major = element_blank(),
+    panel.border = element_rect(color = "grey80", linewidth = 0.4),
+    panel.spacing = unit(0.9, "lines"),
+    axis.title.y = element_text(face = "bold", size = 40, margin = margin(r = 8)),
+    axis.text.x = element_text(face = "bold", size = 36),
+    axis.text.y = element_text(size = 36, color = "grey30"),
+    axis.ticks = element_line(color = "grey70")
+  )
+
+save_and_show(p_facet_bv, "boxviolin_allproteins_facet.tiff", width = 16, height = ceiling(length(daps) / 5) * 3.6)
+```
+
+```{r wilcox-summary}
+# Wilcoxon test summary (Controls vs. Patients), exported to CSV
+wilcox_dap_summary <- map_dfr(daps, function(prot) {
+  df_p <- scatter_df %>% filter(protein == prot, !is.na(log2_value))
+
+  ctrl_vals <- df_p %>% filter(group == "Controls") %>% pull(log2_value)
+  pat_vals  <- df_p %>% filter(group == "Patients") %>% pull(log2_value)
+
+  test <- wilcox.test(pat_vals, ctrl_vals)
+
+  tibble(
+    protein         = prot,
+    n_controls      = length(ctrl_vals),
+    n_patients      = length(pat_vals),
+    median_controls = round(median(ctrl_vals), 3),
+    median_patients = round(median(pat_vals), 3),
+    W_statistic     = unname(test$statistic),
+    p_value         = test$p.value
+  )
+}) %>%
+  mutate(
+    p_adj = p.adjust(p_value, method = "BH"),
+    sig = case_when(p_value < 0.001 ~ "***", p_value < 0.01 ~ "**",
+                    p_value < 0.05 ~ "*", p_value < 0.10 ~ "\u2020", TRUE ~ ""),
+    sig_fdr = case_when(p_adj < 0.05 ~ "*", p_adj < 0.10 ~ "\u2020", TRUE ~ "")
+  ) %>%
+  arrange(p_value)
+
+wilcox_dap_summary
+write.csv(wilcox_dap_summary, "wilcox_summary_daps_controls_vs_patients.csv", row.names = FALSE)
+```
+
+## 8.4 SPRS ~ protein, univariate regression (age + sex adjusted)
+
+Two parallel versions of the same model: (a) raw SPRS outcome, and (b) log10-transformed SPRS.
+SPRS can be 0, so (b) uses `log10(total_score + 1)`.
+
+```{r sprs-regression-fn}
+run_univariate_sprs <- function(sample_ids, protein_list, expr_mat, meta_df,
+                                outcome = "total_score", outcome_label = "SPRS") {
+  map_dfr(protein_list, function(prot) {
+    df_fit <- data.frame(
+      hnhx_study_id = sample_ids,
+      protein_val   = as.numeric(expr_mat[prot, sample_ids])
+    ) %>%
+      left_join(meta_df %>% select(hnhx_study_id, all_of(outcome), age_y_corrected, sex),
+                by = "hnhx_study_id") %>%
+      drop_na()
+
+    if (nrow(df_fit) < 5) return(NULL)
+
+    df_fit <- df_fit %>% mutate(protein_val = log2(protein_val + 0.01))
+    fml <- as.formula(paste(outcome, "~ age_y_corrected + sex + protein_val"))
+    fit <- lm(fml, data = df_fit)
+
+    tidy(fit, conf.int = TRUE) %>%
+      dplyr::filter(term == "protein_val") %>%
+      mutate(
+        protein = prot, outcome = outcome_label, n = nrow(df_fit), r2 = summary(fit)$r.squared,
+        sig = case_when(p.value < 0.001 ~ "***", p.value < 0.01 ~ "**",
+                        p.value < 0.05 ~ "*", p.value < 0.10 ~ "\u2020", TRUE ~ "")
+      )
+  }) %>%
+    mutate(p_adj = p.adjust(p.value, method = "BH"),
+           sig_fdr = case_when(p_adj < 0.05 ~ "*", p_adj < 0.10 ~ "\u2020", TRUE ~ ""))
+}
+
+plot_sprs_forest <- function(uni_results, n_total, x_lab, title_suffix) {
+  ggplot(uni_results, aes(x = estimate, y = reorder(protein, estimate), colour = p.value < 0.05)) +
+    geom_vline(xintercept = 0, linetype = "dashed", colour = "grey60") +
+    geom_errorbarh(aes(xmin = conf.low, xmax = conf.high), height = 0.25, linewidth = 0.35) +
+    geom_point(size = 3) +
+    geom_text(aes(x = conf.high, label = sig), hjust = -0.3, size = 14, show.legend = FALSE) +
+    scale_colour_manual(values = c("TRUE" = "#e08c00", "FALSE" = "grey50"),
+                        labels = c("TRUE" = "p < 0.05", "FALSE" = "p \u2265 0.05"), name = NULL) +
+    labs(
+      title = paste0("SPRS Association \u2014 All Patients", title_suffix),
+      subtitle = paste0("n = ", n_total, " \u00b7 linear regression per protein, adjusted for age and sex"),
+      x = x_lab, y = NULL,
+      caption = "\u2020 p<0.10  * p<0.05  ** p<0.01  *** p<0.001 (nominal)\nProteins log2-transformed (pg/mL) \u00b7 BH-FDR correction applied"
+    ) +
+    theme_bw(base_size = 20, base_family = "mont") +
+    theme(
+      plot.title = element_text(face = "bold", size = 42),
+      plot.subtitle = element_text(size = 36, colour = "grey20", family = "mont"),
+      plot.caption = element_text(size = 36, colour = "grey20", hjust = 0, lineheight = 0.5),
+      legend.position = "none",
+      panel.border = element_rect(colour = "grey50"),
+      panel.grid.major.x = element_line(colour = "grey92"),
+      axis.title.x = element_text(size = 36, family = "label_font"),
+      axis.text = element_text(size = 36)
+    )
+}
+```
+
+### 8.4a Raw SPRS, 10 DAPs
+
+```{r sprs-regression-raw}
+df_all_patients <- patient_metadata %>%
+  dplyr::filter(!is.na(total_score)) %>%
+  mutate(sex = factor(sex, levels = c("Female", "Male")))
+
+n_total <- nrow(df_all_patients)
+
+uni_results_raw <- run_univariate_sprs(df_all_patients$hnhx_study_id, daps,
+                                       protein_matrix_final, df_all_patients,
+                                       outcome = "total_score", outcome_label = "SPRS (raw)")
+uni_results_raw
+
+forest_sprs_raw <- plot_sprs_forest(uni_results_raw, n_total, "\u03b2 coefficient (95% CI)", "")
+save_and_show(forest_sprs_raw, "forest_sprs_allpatients_raw.png", width = 8, height = 0.2 * length(daps) + 3)
+```
+
+### 8.4b Raw SPRS, all proteins
+
+```{r sprs-regression-raw-all}
+uni_results_raw_all <- run_univariate_sprs(df_all_patients$hnhx_study_id, all_proteins,
+                                           protein_matrix_final, df_all_patients,
+                                           outcome = "total_score", outcome_label = "SPRS (raw)")
+uni_results_raw_all
+
+forest_sprs_raw_all <- plot_sprs_forest(uni_results_raw_all, n_total, "\u03b2 coefficient (95% CI)",
+                                        " \u2014 All Proteins") +
+  # FDR-significant proteins highlighted with an open red ring
+  geom_point(data = uni_results_raw_all %>% filter(p_adj < 0.05),
+             aes(x = estimate, y = reorder(protein, estimate)),
+             color = "#a00000", size = 4, shape = 1, stroke = 1.2, inherit.aes = FALSE) +
+  theme(legend.position = "none",
+        legend.text  = element_text(size = 40),
+        legend.title = element_text(size = 40))
+
+save_and_show(forest_sprs_raw_all, "forest_sprs_allpatients_raw_ALLPROTEINS.png", width = 7, height = 0.28 * length(all_proteins) + 2)
+
+write.csv(uni_results_raw_all, "uni_results_raw_all.csv", row.names = FALSE)
+```
+
+### 8.4c log10(SPRS + 1), 10 DAPs
+
+```{r sprs-regression-log10}
+df_all_patients <- df_all_patients %>%
+  mutate(total_score_log10 = log10(total_score + 1))
+
+uni_results_log10 <- run_univariate_sprs(df_all_patients$hnhx_study_id, daps,
+                                         protein_matrix_final, df_all_patients,
+                                         outcome = "total_score_log10", outcome_label = "log10(SPRS + 1)")
+uni_results_log10
+
+forest_sprs_log10 <- plot_sprs_forest(uni_results_log10, n_total,
+                                      "\u03b2 coefficient (95% CI), log10(SPRS + 1)", " \u2014 log10(SPRS + 1)")
+save_and_show(forest_sprs_log10, "forest_sprs_allpatients_log10.png", width = 10, height = 0.3 * length(daps) + 3)
+```
+
+### 8.4d Raw vs. log10 comparison
+
+```{r sprs-regression-compare}
+sprs_transform_compare <- bind_rows(uni_results_raw, uni_results_log10) %>%
+  dplyr::select(protein, outcome, estimate, std.error, p.value, p_adj, sig, sig_fdr, r2, n)
+
+sprs_transform_compare
+write.csv(sprs_transform_compare, "sprs_regression_raw_vs_log10.csv", row.names = FALSE)
+```
+
+## 8.5 SPRS vs. selected proteins (scatter with adjusted β)
+
+```{r sprs-selected}
+proteins_sel <- c("VSNL1", "NEFL", "ITGB2", "ITGAM")
+
+sprs_age_df <- protein_matrix_final[proteins_sel, rownames(ann_col)] %>%
+  as.data.frame() %>%
+  rownames_to_column("protein") %>%
+  pivot_longer(-protein, names_to = "hnhx_study_id", values_to = "value") %>%
+  mutate(value = as.numeric(value), log2_value = log2(value + 0.01)) %>%
+  left_join(
+    ann_col %>% as.data.frame() %>% rownames_to_column("hnhx_study_id") %>%
+      select(hnhx_study_id, group),
+    by = "hnhx_study_id"
+  ) %>%
+  left_join(
+    patient_metadata %>% select(hnhx_study_id, total_score, age_y_corrected, sex),
+    by = "hnhx_study_id"
+  ) %>%
+  filter(!is.na(total_score), !is.na(age_y_corrected), !is.na(sex)) %>%
+  mutate(group = factor(group, levels = c("Controls", "Patients")),
+         sex   = factor(sex, levels = c("Female", "Male")))
+
+# Adjusted beta (age + sex + protein), same model spec as run_univariate_sprs()
+beta_sprs_sel <- map_dfr(proteins_sel, function(prot) {
+  df_fit <- sprs_age_df %>% filter(protein == prot)
+  fit <- lm(total_score ~ age_y_corrected + sex + log2_value, data = df_fit)
+  tidy(fit, conf.int = TRUE) %>%
+    filter(term == "log2_value") %>%
+    mutate(
+      protein = prot, n = nrow(df_fit), r2 = summary(fit)$r.squared,
+      sig = case_when(p.value < 0.001 ~ "***", p.value < 0.01 ~ "**",
+                      p.value < 0.05 ~ "*", p.value < 0.10 ~ "\u2020", TRUE ~ ""),
+      label = paste0("\u03b2 = ", round(estimate, 2), sig, "\np = ",
+                     formatC(p.value, format = "e", digits = 2))
+    )
+})
+
+beta_sprs_sel
+
+sprs_age_df    <- sprs_age_df   %>% mutate(protein = factor(protein, levels = proteins_sel))
+beta_labels_ga <- beta_sprs_sel %>% mutate(protein = factor(protein, levels = proteins_sel))
+```
+
+```{r sprs-selected-plot}
+p_sprs_sig <- ggplot(sprs_age_df, aes(x = log2_value, y = total_score)) +
+  geom_point(size = 2, alpha = 0.5, color = "#e08c00") +
+  geom_smooth(method = "lm", se = TRUE, linewidth = 0.6, alpha = 0.15, color = "#e08c00", fill = "#e08c00") +
+  geom_text(data = beta_labels_ga, aes(x = -Inf, y = Inf, label = label), inherit.aes = FALSE,
+            hjust = -0.1, vjust = 1.15, size = 18, family = "label_font", color = "grey15",
+            fontface = "bold", lineheight = 0.4) +
+  facet_wrap(~ protein, scales = "free", nrow = 2) +
+  scale_y_continuous(breaks = seq(0, 52, by = 8), limits = c(0, 52), expand = expansion(mult = c(0.05, 0.2))) +
+  labs(x = expression(log[2]*"(Quantified Value, pg/mL)"), y = "SPRS score") +
+  theme_bw(base_size = 14, base_family = "mont") +
+  theme(
+    strip.text = element_text(face = "bold", size = 40),
+    strip.background = element_rect(fill = "grey93", color = NA),
+    panel.grid.minor = element_blank(),
+    panel.grid.major = element_blank(),
+    panel.border = element_rect(color = "grey80", linewidth = 0.4),
+    panel.spacing = unit(1.2, "lines"),
+    axis.title = element_text(face = "bold", size = 48),
+    axis.text = element_text(face = "bold", size = 40)
+  )
+
+save_and_show(p_sprs_sig, "scatter_sprs_sig.png", width = 6, height = 6)
+```
+
+# Session info
+
+```{r session-info}
+sessionInfo()
+```
+Code in this repository was developed with assistance from Claude (Anthropic), an AI assistant, which was used to help refactor and debug the analysis code, write plotting and helper functions, and restructure the repository. All analytical decisions, parameter choices, and interpretation of results were made by the author, who reviewed and tested all code.
